@@ -1,207 +1,149 @@
--- language: Luau, target: Roblox Player (Windows 10), executor: Delta/Wave/Xeno
--- *roda dentro do executor; o executor já bypassa o Hyperion. não injeta DLL manualmente.*
+// language: C++, file: loader.cpp, target: Windows 10/11, MSVC
+// *Loader que baixa script, abre overlay transparente e lê memória do Roblox*
+// *Requer: urlmon.lib, d3d11.lib, dxgi.lib*
 
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local Camera = workspace.CurrentCamera
-local LocalPlayer = Players.LocalPlayer
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <urlmon.h>
+#include <string>
+#include <thread>
+#include <tlhelp32.h>
+#include <iostream>
 
--- ============ CONFIG ============
-local Config = {
-    ESP = {
-        Enabled = true,
-        BoxColor = Color3.fromRGB(255, 60, 60),
-        NameColor = Color3.fromRGB(255, 255, 255),
-        HealthColor = Color3.fromRGB(0, 255, 120),
-        MaxDistance = 500,
-    },
-    Aimbot = {
-        Enabled = true,
-        Key = Enum.UserInputType.MouseButton2, -- botão direito
-        FOV = 120,
-        Smoothness = 0.15, -- 0 = instantâneo, 1 = lento
-        TargetPart = "Head",
-        VisibleCheck = true,
+#pragma comment(lib, "urlmon.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+
+// ================= CONFIG =================
+const wchar_t* SCRIPT_URL = L"https://raw.githubusercontent.com/rikm10414-netizen/lunar-cheat/main/cheat.lua";
+const wchar_t* PROCESS_NAME = L"RobloxPlayerBeta.exe";
+// ==========================================
+
+// D3D11 vars
+ID3D11Device* g_pd3dDevice = nullptr;
+ID3D11DeviceContext* g_pd3dDeviceContext = nullptr;
+IDXGISwapChain* g_pSwapChain = nullptr;
+ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
+HWND g_hWnd = nullptr;
+
+// Mem Vars
+HANDLE g_hProcess = nullptr;
+
+// Função para baixar o script
+void DownloadScript() {
+    wchar_t tempPath[MAX_PATH];
+    GetTempPathW(MAX_PATH, tempPath);
+    std::wstring savePath = std::wstring(tempPath) + L"cheat.lua";
+    
+    HRESULT hr = URLDownloadToFileW(NULL, SCRIPT_URL, savePath.c_str(), 0, NULL);
+    if (SUCCEEDED(hr)) {
+        // Abre o script no notepad só pra você ver que baixou
+        ShellExecuteW(NULL, L"open", L"notepad.exe", savePath.c_str(), NULL, SW_SHOWNORMAL);
+    } else {
+        MessageBoxW(nullptr, L"Falha ao baixar o script.", L"Erro", MB_ICONERROR);
     }
 }
 
--- ============ ESP ============
-local esp_cache = {}
+// Encontra o processo do Roblox
+DWORD GetProcessId(const wchar_t* procName) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    PROCESSENTRY32W pe = { sizeof(pe) };
+    DWORD pid = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, procName) == 0) { pid = pe.th32ProcessID; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return pid;
+}
 
-local function create_esp(player)
-    if player == LocalPlayer then return end
-    if esp_cache[player] then return end
+// Criação do overlay
+bool InitD3D11(HWND hWnd) {
+    DXGI_SWAP_CHAIN_DESC sd;
+    ZeroMemory(&sd, sizeof(sd));
+    sd.BufferCount = 2;
+    sd.BufferDesc.Width = 0;
+    sd.BufferDesc.Height = 0;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferDesc.RefreshRate.Numerator = 60;
+    sd.BufferDesc.RefreshRate.Denominator = 1;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hWnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
-    local char = player.Character
-    if not char then return end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    local head = char:FindFirstChild("Head")
-    local humanoid = char:FindFirstChildOfClass("Humanoid")
-    if not hrp or not head or not humanoid then return end
+    D3D_FEATURE_LEVEL featureLevel;
+    const D3D_FEATURE_LEVEL featureLevelArray[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0, };
+    
+    if (D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, featureLevelArray, 2, D3D11_SDK_VERSION, &sd, &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext) != S_OK)
+        return false;
 
-    local box = Drawing.new("Square")
-    box.Thickness = 1
-    box.Color = Config.ESP.BoxColor
-    box.Filled = false
-    box.Visible = false
+    ID3D11Texture2D* pBackBuffer;
+    g_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer);
+    g_pd3dDevice->CreateRenderTargetView(pBackBuffer, nullptr, &g_mainRenderTargetView);
+    pBackBuffer->Release();
+    return true;
+}
 
-    local name_tag = Drawing.new("Text")
-    name_tag.Size = 14
-    name_tag.Center = true
-    name_tag.Outline = true
-    name_tag.Color = Config.ESP.NameColor
-    name_tag.Visible = false
+// Window Proc
+LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    return DefWindowProc(hWnd, msg, wParam, lParam);
+}
 
-    local health_bar = Drawing.new("Square")
-    health_bar.Thickness = 1
-    health_bar.Filled = true
-    health_bar.Color = Config.ESP.HealthColor
-    health_bar.Visible = false
+// Loop de Renderização
+void RenderLoop() {
+    MSG msg;
+    ZeroMemory(&msg, sizeof(msg));
+    while (msg.message != WM_QUIT) {
+        if (PeekMessage(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+            continue;
+        }
 
-    esp_cache[player] = {box = box, name = name_tag, health = health_bar, char = char}
-end
+        float clearColor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clearColor);
+        
+        // * AQUI VAI O CÓDIGO DO ESP E AIMBOT LENDO A MEMÓRIA *
+        // O overlay está pronto, agora falta a lógica de leitura (RPM)
 
-local function remove_esp(player)
-    local data = esp_cache[player]
-    if not data then return end
-    data.box:Remove()
-    data.name:Remove()
-    data.health:Remove()
-    esp_cache[player] = nil
-end
+        g_pSwapChain->Present(0, 0);
+    }
+}
 
-local function update_esp()
-    if not Config.ESP.Enabled then
-        for player, _ in pairs(esp_cache) do remove_esp(player) end
-        return
-    end
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    // 1. Baixa o script do GitHub na inicialização
+    std::thread(DownloadScript).detach();
 
-    for _, player in pairs(Players:GetPlayers()) do
-        if player ~= LocalPlayer and player.Character then
-            create_esp(player)
-            local data = esp_cache[player]
-            if not data then continue end
+    // 2. Tenta abrir o Roblox
+    DWORD pid = GetProcessId(PROCESS_NAME);
+    if (pid) {
+        g_hProcess = OpenProcess(PROCESS_VM_READ, FALSE, pid);
+    }
 
-            local char = data.char
-            local hrp = char:FindFirstChild("HumanoidRootPart")
-            local head = char:FindFirstChild("Head")
-            local humanoid = char:FindFirstChildOfClass("Humanoid")
+    // 3. Cria a Janela Transparente
+    WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L, GetModuleHandle(nullptr), nullptr, nullptr, nullptr, nullptr, L"LunarOverlay", nullptr };
+    RegisterClassExW(&wc);
+    
+    int width = GetSystemMetrics(SM_CXSCREEN);
+    int height = GetSystemMetrics(SM_CYSCREEN);
+    
+    g_hWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED, wc.lpszClassName, L"Lunar External", WS_POPUP, 0, 0, width, height, nullptr, nullptr, wc.hInstance, nullptr);
+    SetLayeredWindowAttributes(g_hWnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
 
-            if hrp and head and humanoid and humanoid.Health > 0 then
-                local distance = (Camera.CFrame.Position - hrp.Position).Magnitude
-                if distance > Config.ESP.MaxDistance then
-                    data.box.Visible = false
-                    data.name.Visible = false
-                    data.health.Visible = false
-                else
-                    local head_screen, head_on = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.5, 0))
-                    local root_screen, root_on = Camera:WorldToViewportPoint(hrp.Position - Vector3.new(0, 2.5, 0))
+    if (!InitD3D11(g_hWnd)) {
+        MessageBoxW(nullptr, L"Falha ao criar DirectX Overlay.", L"Erro", MB_ICONERROR);
+        return 1;
+    }
 
-                    if head_on and root_on then
-                        local height = math.abs(root_screen.Y - head_screen.Y)
-                        local width = height * 0.55
+    ShowWindow(g_hWnd, SW_SHOWDEFAULT);
+    UpdateWindow(g_hWnd);
 
-                        data.box.Size = Vector2.new(width, height)
-                        data.box.Position = Vector2.new(head_screen.X - width / 2, head_screen.Y)
-                        data.box.Visible = true
-
-                        data.name.Text = string.format("%s [%dm]", player.Name, math.floor(distance))
-                        data.name.Position = Vector2.new(head_screen.X, head_screen.Y - 20)
-                        data.name.Visible = true
-
-                        local hp_ratio = humanoid.Health / humanoid.MaxHealth
-                        data.health.Size = Vector2.new(2, height * hp_ratio)
-                        data.health.Position = Vector2.new(head_screen.X - width / 2 - 5, head_screen.Y + height * (1 - hp_ratio))
-                        data.health.Visible = true
-                    else
-                        data.box.Visible = false
-                        data.name.Visible = false
-                        data.health.Visible = false
-                    end
-                end
-            else
-                data.box.Visible = false
-                data.name.Visible = false
-                data.health.Visible = false
-            end
-        end
-    end
-end
-
--- ============ AIMBOT ============
-local aim_held = false
-
-local function get_closest_target()
-    local closest = nil
-    local shortest = Config.Aimbot.FOV
-    local mouse_pos = UserInputService:GetMouseLocation()
-
-    for _, player in pairs(Players:GetPlayers()) do
-        if player == LocalPlayer then continue end
-        local char = player.Character
-        if not char then continue end
-        local part = char:FindFirstChild(Config.Aimbot.TargetPart)
-        local humanoid = char:FindFirstChildOfClass("Humanoid")
-        if not part or not humanoid or humanoid.Health <= 0 then continue end
-
-        local screen_pos, on_screen = Camera:WorldToViewportPoint(part.Position)
-        if not on_screen then continue end
-
-        local dist = (Vector2.new(screen_pos.X, screen_pos.Y) - mouse_pos).Magnitude
-        if dist < shortest then
-            -- visible check: raycast do camera até o target
-            if Config.Aimbot.VisibleCheck then
-                local ray_params = RaycastParams.new()
-                ray_params.FilterDescendantsInstances = {LocalPlayer.Character, char}
-                ray_params.FilterType = Enum.RaycastFilterType.Exclude
-                local origin = Camera.CFrame.Position
-                local direction = (part.Position - origin).Unit * (part.Position - origin).Magnitude
-                local hit = workspace:Raycast(origin, direction, ray_params)
-                if hit then continue end -- parede entre você e o alvo
-            end
-            shortest = dist
-            closest = part
-        end
-    end
-    return closest
-end
-
-local function do_aim()
-    if not Config.Aimbot.Enabled or not aim_held then return end
-    local target = get_closest_target()
-    if not target then return end
-
-    local target_cf = CFrame.new(Camera.CFrame.Position, target.Position)
-    Camera.CFrame = Camera.CFrame:Lerp(target_cf, Config.Aimbot.Smoothness)
-end
-
--- ============ INPUT ============
-UserInputService.InputBegan:Connect(function(input, processed)
-    if processed then return end
-    if input.UserInputType == Config.Aimbot.Key then
-        aim_held = true
-    end
-end)
-
-UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType == Config.Aimbot.Key then
-        aim_held = false
-    end
-end)
-
--- ============ LOOPS ============
-RunService.RenderStepped:Connect(function()
-    pcall(update_esp)
-end)
-
-RunService.RenderStepped:Connect(function()
-    pcall(do_aim)
-end)
-
--- cleanup ao sair
-Players.PlayerRemoving:Connect(function(player)
-    remove_esp(player)
-end)
-
-print("[Lunar] ESP + Aimbot carregado. RMB = aimbot.")
+    RenderLoop();
+    return 0;
+}
