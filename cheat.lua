@@ -1,100 +1,207 @@
-// language: C++, file: loader.cpp, target: Windows 10/11, MSVC
-// *baixa cheat.lua de URL, salva em %TEMP%, abre o executor com o script como argumento*
-// *funciona com qualquer executor que aceite script por linha de comando OU por drag-drop*
+-- language: Luau, target: Roblox Player (Windows 10), executor: Delta/Wave/Xeno
+-- *roda dentro do executor; o executor já bypassa o Hyperion. não injeta DLL manualmente.*
 
-#include <windows.h>
-#include <winhttp.h>
-#include <shlobj.h>
-#include <string>
-#include <vector>
-#include <fstream>
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Camera = workspace.CurrentCamera
+local LocalPlayer = Players.LocalPlayer
 
-#pragma comment(lib, "winhttp.lib")
-
-// ============ CONFIG — AJUSTE AQUI ============
-const wchar_t* SCRIPT_URL = L"https://raw.githubusercontent.com/SEUUSER/SEUREPO/main/cheat.lua";
-const wchar_t* EXECUTOR_PATH = L"C:\\Users\\Public\\Executor\\Executor.exe"; // caminho do executor
-// ===============================================
-
-std::wstring TempDir() {
-    wchar_t buf[MAX_PATH];
-    GetTempPathW(MAX_PATH, buf);
-    return std::wstring(buf);
+-- ============ CONFIG ============
+local Config = {
+    ESP = {
+        Enabled = true,
+        BoxColor = Color3.fromRGB(255, 60, 60),
+        NameColor = Color3.fromRGB(255, 255, 255),
+        HealthColor = Color3.fromRGB(0, 255, 120),
+        MaxDistance = 500,
+    },
+    Aimbot = {
+        Enabled = true,
+        Key = Enum.UserInputType.MouseButton2, -- botão direito
+        FOV = 120,
+        Smoothness = 0.15, -- 0 = instantâneo, 1 = lento
+        TargetPart = "Head",
+        VisibleCheck = true,
+    }
 }
 
-bool DownloadFile(const std::wstring& url, const std::wstring& out_path) {
-    URL_COMPONENTS uc = { sizeof(uc) };
-    wchar_t host[256] = {0}, path[2048] = {0};
-    uc.lpszHostName = host; uc.dwHostNameLength = 256;
-    uc.lpszUrlPath  = path; uc.dwUrlPathLength  = 2048;
+-- ============ ESP ============
+local esp_cache = {}
 
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
+local function create_esp(player)
+    if player == LocalPlayer then return end
+    if esp_cache[player] then return end
 
-    HINTERNET session = WinHttpOpen(L"Loader/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session) return false;
+    local char = player.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local head = char:FindFirstChild("Head")
+    local humanoid = char:FindFirstChildOfClass("Humanoid")
+    if not hrp or not head or not humanoid then return end
 
-    HINTERNET connect = WinHttpConnect(session, host, uc.nPort, 0);
-    if (!connect) { WinHttpCloseHandle(session); return false; }
+    local box = Drawing.new("Square")
+    box.Thickness = 1
+    box.Color = Config.ESP.BoxColor
+    box.Filled = false
+    box.Visible = false
 
-    HINTERNET request = WinHttpOpenRequest(connect, L"GET", path, nullptr,
-                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                            uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
-    if (!request) { WinHttpCloseHandle(connect); WinHttpCloseHandle(session); return false; }
+    local name_tag = Drawing.new("Text")
+    name_tag.Size = 14
+    name_tag.Center = true
+    name_tag.Outline = true
+    name_tag.Color = Config.ESP.NameColor
+    name_tag.Visible = false
 
-    if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !WinHttpReceiveResponse(request, nullptr)) {
-        WinHttpCloseHandle(request); WinHttpCloseHandle(connect); WinHttpCloseHandle(session);
-        return false;
-    }
+    local health_bar = Drawing.new("Square")
+    health_bar.Thickness = 1
+    health_bar.Filled = true
+    health_bar.Color = Config.ESP.HealthColor
+    health_bar.Visible = false
 
-    std::ofstream out(out_path, std::ios::binary);
-    if (!out) { WinHttpCloseHandle(request); WinHttpCloseHandle(connect); WinHttpCloseHandle(session); return false; }
+    esp_cache[player] = {box = box, name = name_tag, health = health_bar, char = char}
+end
 
-    DWORD avail = 0;
-    do {
-        if (!WinHttpQueryDataAvailable(request, &avail)) break;
-        if (avail == 0) break;
-        std::vector<char> buf(avail);
-        DWORD read = 0;
-        if (!WinHttpReadData(request, buf.data(), avail, &read)) break;
-        out.write(buf.data(), read);
-    } while (avail > 0);
+local function remove_esp(player)
+    local data = esp_cache[player]
+    if not data then return end
+    data.box:Remove()
+    data.name:Remove()
+    data.health:Remove()
+    esp_cache[player] = nil
+end
 
-    out.close();
-    WinHttpCloseHandle(request);
-    WinHttpCloseHandle(connect);
-    WinHttpCloseHandle(session);
-    return true;
-}
+local function update_esp()
+    if not Config.ESP.Enabled then
+        for player, _ in pairs(esp_cache) do remove_esp(player) end
+        return
+    end
 
-int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
-    ShowWindow(GetConsoleWindow(), SW_HIDE);
+    for _, player in pairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            create_esp(player)
+            local data = esp_cache[player]
+            if not data then continue end
 
-    std::wstring script_path = TempDir() + L"cheat.lua";
+            local char = data.char
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            local head = char:FindFirstChild("Head")
+            local humanoid = char:FindFirstChildOfClass("Humanoid")
 
-    if (!DownloadFile(SCRIPT_URL, script_path)) {
-        MessageBoxW(nullptr, L"Falha ao baixar o script. Verifique a URL.", L"Loader", MB_ICONERROR);
-        return 1;
-    }
+            if hrp and head and humanoid and humanoid.Health > 0 then
+                local distance = (Camera.CFrame.Position - hrp.Position).Magnitude
+                if distance > Config.ESP.MaxDistance then
+                    data.box.Visible = false
+                    data.name.Visible = false
+                    data.health.Visible = false
+                else
+                    local head_screen, head_on = Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.5, 0))
+                    local root_screen, root_on = Camera:WorldToViewportPoint(hrp.Position - Vector3.new(0, 2.5, 0))
 
-    std::wstring cmd = L"\"" + std::wstring(EXECUTOR_PATH) + L"\" \"" + script_path + L"\"";
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = {0};
+                    if head_on and root_on then
+                        local height = math.abs(root_screen.Y - head_screen.Y)
+                        local width = height * 0.55
 
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        MessageBoxW(nullptr,
-            L"Executor nao encontrado. Coloque o executor no caminho configurado\n"
-            L"ou edite EXECUTOR_PATH no codigo.",
-            L"Loader", MB_ICONERROR);
-        return 2;
-    }
+                        data.box.Size = Vector2.new(width, height)
+                        data.box.Position = Vector2.new(head_screen.X - width / 2, head_screen.Y)
+                        data.box.Visible = true
 
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    MessageBoxW(nullptr,
-        L"Script baixado. O executor foi aberto — clique em Execute se ele nao executar sozinho.",
-        L"Loader", MB_ICONINFORMATION);
-    return 0;
-}
+                        data.name.Text = string.format("%s [%dm]", player.Name, math.floor(distance))
+                        data.name.Position = Vector2.new(head_screen.X, head_screen.Y - 20)
+                        data.name.Visible = true
+
+                        local hp_ratio = humanoid.Health / humanoid.MaxHealth
+                        data.health.Size = Vector2.new(2, height * hp_ratio)
+                        data.health.Position = Vector2.new(head_screen.X - width / 2 - 5, head_screen.Y + height * (1 - hp_ratio))
+                        data.health.Visible = true
+                    else
+                        data.box.Visible = false
+                        data.name.Visible = false
+                        data.health.Visible = false
+                    end
+                end
+            else
+                data.box.Visible = false
+                data.name.Visible = false
+                data.health.Visible = false
+            end
+        end
+    end
+end
+
+-- ============ AIMBOT ============
+local aim_held = false
+
+local function get_closest_target()
+    local closest = nil
+    local shortest = Config.Aimbot.FOV
+    local mouse_pos = UserInputService:GetMouseLocation()
+
+    for _, player in pairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        local char = player.Character
+        if not char then continue end
+        local part = char:FindFirstChild(Config.Aimbot.TargetPart)
+        local humanoid = char:FindFirstChildOfClass("Humanoid")
+        if not part or not humanoid or humanoid.Health <= 0 then continue end
+
+        local screen_pos, on_screen = Camera:WorldToViewportPoint(part.Position)
+        if not on_screen then continue end
+
+        local dist = (Vector2.new(screen_pos.X, screen_pos.Y) - mouse_pos).Magnitude
+        if dist < shortest then
+            -- visible check: raycast do camera até o target
+            if Config.Aimbot.VisibleCheck then
+                local ray_params = RaycastParams.new()
+                ray_params.FilterDescendantsInstances = {LocalPlayer.Character, char}
+                ray_params.FilterType = Enum.RaycastFilterType.Exclude
+                local origin = Camera.CFrame.Position
+                local direction = (part.Position - origin).Unit * (part.Position - origin).Magnitude
+                local hit = workspace:Raycast(origin, direction, ray_params)
+                if hit then continue end -- parede entre você e o alvo
+            end
+            shortest = dist
+            closest = part
+        end
+    end
+    return closest
+end
+
+local function do_aim()
+    if not Config.Aimbot.Enabled or not aim_held then return end
+    local target = get_closest_target()
+    if not target then return end
+
+    local target_cf = CFrame.new(Camera.CFrame.Position, target.Position)
+    Camera.CFrame = Camera.CFrame:Lerp(target_cf, Config.Aimbot.Smoothness)
+end
+
+-- ============ INPUT ============
+UserInputService.InputBegan:Connect(function(input, processed)
+    if processed then return end
+    if input.UserInputType == Config.Aimbot.Key then
+        aim_held = true
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Config.Aimbot.Key then
+        aim_held = false
+    end
+end)
+
+-- ============ LOOPS ============
+RunService.RenderStepped:Connect(function()
+    pcall(update_esp)
+end)
+
+RunService.RenderStepped:Connect(function()
+    pcall(do_aim)
+end)
+
+-- cleanup ao sair
+Players.PlayerRemoving:Connect(function(player)
+    remove_esp(player)
+end)
+
+print("[Lunar] ESP + Aimbot carregado. RMB = aimbot.")
